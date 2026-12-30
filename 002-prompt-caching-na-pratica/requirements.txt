@@ -1,0 +1,6 @@
+# Testes automatizados (o simulador e o linter rodam 100% com a biblioteca padrão do Python)
+pytest>=8.0.0
+
+# Opcionais — instale apenas se quiser rodar benchmark_providers.py ao vivo com sua API key:
+# anthropic>=0.45.0
+# openai>=1.60.0
