@@ -1,6 +1,6 @@
 # Episódio 001 — MCP na Prática (`monitor-dev`)
 
-Código prático oficial do Episódio 001 do canal **Bridges um Software Engineering** (`@jrbridgess`): **"MCP Explicado de Verdade: O 'USB-C' que Conecta IAs ao Código"**.
+Código prático oficial do Episódio 001 do canal **Bridges um Software Engineering** ([@BridgesumSoftwareEngineering](https://www.youtube.com/@BridgesumSoftwareEngineering)): **"MCP Explicado de Verdade: O 'USB-C' que Conecta IAs ao Código"**.
 
 Este projeto implementa um servidor **Model Context Protocol (MCP)** real em Python com o SDK oficial (`FastMCP`), expondo os **3 primitivos** do protocolo:
 

@@ -1,4 +1,4 @@
-"""Servidor MCP de exemplo do Episódio 001 — Bridges um Software Engineering (@jrbridgess).
+"""Servidor MCP de exemplo do Episódio 001 — Bridges um Software Engineering (@BridgesumSoftwareEngineering).
 
 Demonstra na prática os 3 primitivos do Model Context Protocol (MCP):
   - Tool:     status_deploy(servico)

@@ -1,6 +1,6 @@
-# Bridges um Software Engineering (`@jrbridgess`)
+# Bridges um Software Engineering (`@BridgesumSoftwareEngineering`)
 
-Repositório oficial de códigos práticos, demonstrações e projetos construídos nos vídeos do canal **Bridges um Software Engineering** ([youtube.com/@jrbridgess](https://www.youtube.com/@jrbridgess)).
+Repositório oficial de códigos práticos, demonstrações e projetos construídos nos vídeos do canal **Bridges um Software Engineering** ([youtube.com/@BridgesumSoftwareEngineering](https://www.youtube.com/@BridgesumSoftwareEngineering)).
 
 ## Episódios
 
