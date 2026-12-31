@@ -4,8 +4,13 @@ Episódio 002 — Bridges um Software Engineering (@BridgesumSoftwareEngineering
 "O erro de 1 linha que faz sua API de IA custar 10x mais (Prompt Caching explicado)"
 
 Roda 100% offline usando apenas a biblioteca padrão do Python (sem API key e sem custo).
-Implementa prefix matching exato por blocos encadeados (inspirado no vLLM / OpenAI):
+Implementa prefix matching exato por blocos encadeados (inspirado no vLLM):
     Hash(bloco_k) = sha256(Hash(bloco_{k-1}) || tokens_do_bloco_k)
+
+É um MODELO DIDÁTICO: o custo é aritmética sobre os preços por token e o TTFT é uma
+estimativa ilustrativa do simulador, não uma medição de API real.
+
+Preços e regras conferidos na documentação oficial em 31/12/2026.
 """
 
 from __future__ import annotations
@@ -13,23 +18,26 @@ from __future__ import annotations
 import hashlib
 import json
 import random
+import sys
 from dataclasses import dataclass, field
 from typing import Dict, List, Sequence, Tuple
 
 
 @dataclass(frozen=True)
 class ModelPricing:
-    """Tabela oficial de preços de entrada por 1 milhão de tokens (MTok)."""
+    """Preço de entrada por 1 milhão de tokens (MTok) e regras de cache do modelo."""
 
     name: str
     base_per_mtok: float
-    cache_write_multiplier: float  # Ex.: 1.25x na Anthropic (TTL 5m), 1.0x na OpenAI
+    cache_write_multiplier: float  # Ex.: 1.25x na Anthropic (TTL 5m), 1.0x no GPT-5
     cache_read_multiplier: float   # Ex.: 0.10x (90% off) no Claude Sonnet 4.6 e GPT-5
     min_cache_tokens: int = 1024
     block_size: int = 128
     ttl_seconds: int = 300         # 5 minutos padrão
+    cached_round_to: int = 1       # OpenAI até o GPT-5.5: cached_tokens em múltiplos de 128
+    # Constantes ILUSTRATIVAS de latência (não são medições de nenhum provedor)
     prefill_ms_per_10k: float = 1800.0
-    cached_prefill_ms_per_10k: float = 270.0  # Redução de ~85% no TTFT
+    cached_prefill_ms_per_10k: float = 270.0
 
 
 CLAUDE_SONNET_4_6 = ModelPricing(
@@ -42,14 +50,16 @@ CLAUDE_SONNET_4_6 = ModelPricing(
     ttl_seconds=300,
 )
 
+# Exemplo histórico: o GPT-5 foi desligado em 11/12/2026 (substituto: gpt-6.2-sol)
 GPT_5 = ModelPricing(
     name="GPT-5 (OpenAI)",
     base_per_mtok=1.25,
-    cache_write_multiplier=1.00,   # Escrita automática sem taxa extra
+    cache_write_multiplier=1.00,   # Até o GPT-5.5: escrita sem taxa extra
     cache_read_multiplier=0.10,    # $0,125/MTok na leitura (90% desconto)
     min_cache_tokens=1024,
     block_size=128,
     ttl_seconds=300,
+    cached_round_to=128,
 )
 
 
@@ -93,6 +103,7 @@ class ScenarioSummary:
 
     @property
     def hit_rate_pct(self) -> float:
+        """Percentual dos TOKENS de entrada lidos do cache (não é % de requisições)."""
         if self.total_input_tokens == 0:
             return 0.0
         return (self.total_cache_read_tokens / self.total_input_tokens) * 100.0
@@ -112,9 +123,13 @@ class KVPrefixCacheEngine:
         now_seconds: float,
         cacheable_prefix_len: int | None = None,
     ) -> RequestStats:
-        """Processa 1 requisição medindo hit/miss exato de prefixo, custo e TTFT."""
+        """Processa 1 requisição medindo hit/miss exato de prefixo, custo e TTFT estimado."""
         total_tokens = len(tokens)
-        if not self.cache_enabled or total_tokens < self.pricing.min_cache_tokens:
+        # Limite de prefixo marcado com breakpoint (ou o prompt inteiro se automático)
+        prefix_limit = total_tokens if cacheable_prefix_len is None else min(cacheable_prefix_len, total_tokens)
+
+        # O mínimo do modelo vale para o PREFIXO cacheável, não para o prompt total
+        if not self.cache_enabled or prefix_limit < self.pricing.min_cache_tokens:
             cost = (total_tokens / 1_000_000) * self.pricing.base_per_mtok
             ttft = (total_tokens / 10_000) * self.pricing.prefill_ms_per_10k
             return RequestStats(
@@ -123,14 +138,12 @@ class KVPrefixCacheEngine:
                 cost_usd=cost,
             )
 
-        # Limite de prefixo marcado com breakpoint (ou o prompt inteiro se automático)
-        prefix_limit = total_tokens if cacheable_prefix_len is None else min(cacheable_prefix_len, total_tokens)
         prefix_tokens = tokens[:prefix_limit]
         tail_tokens = total_tokens - prefix_limit
 
         # Verifica blocos encadeados exatos do prefixo
         block_size = self.pricing.block_size
-        # Para alinhar com a simulação exata de 10.000 tokens de prefixo (inclusive resto do último bloco)
+        # Inclui o resto do último bloco (10.000 tokens = 78 blocos de 128 + 16)
         full_hashes = chained_block_hashes(prefix_tokens, block_size=block_size)
         remainder_start = len(full_hashes) * block_size
         if remainder_start < len(prefix_tokens):
@@ -157,11 +170,15 @@ class KVPrefixCacheEngine:
         write_tokens = len(prefix_tokens) - matched_tokens
         uncached_tokens = tail_tokens
 
+        # Arredonda a leitura para baixo; a sobra é cobrada como entrada normal
+        rounded = matched_tokens - matched_tokens % self.pricing.cached_round_to
+        uncached_tokens += matched_tokens - rounded
+        matched_tokens = rounded
+
         # Grava todos os blocos do prefixo no cache com novo TTL
         for blk_hash in full_hashes:
             self._store[blk_hash] = now_seconds + self.pricing.ttl_seconds
 
-        # Custo oficial
         base = self.pricing.base_per_mtok
         cost = (
             (matched_tokens / 1_000_000) * (base * self.pricing.cache_read_multiplier)
@@ -169,7 +186,7 @@ class KVPrefixCacheEngine:
             + (uncached_tokens / 1_000_000) * base
         )
 
-        # TTFT estimado: tokens em cache pulam o prefill pesado (-85%)
+        # TTFT estimado (ilustrativo): tokens em cache pulam o prefill pesado
         recomputed = write_tokens + uncached_tokens
         ttft = (
             (matched_tokens / 10_000) * self.pricing.cached_prefill_ms_per_10k
@@ -201,7 +218,7 @@ def run_scenario(
     mode: str = "optimized",
     interval_seconds: float = 10.0,
 ) -> ScenarioSummary:
-    """Executa 1.000 requisições simulando cada cenário real de produção.
+    """Executa N requisições simulando cada cenário real de produção.
 
     Modos disponíveis:
     - "bug_timestamp_top": `datetime.now()` na linha 1 (quebra bloco 0 a cada requisição)
@@ -210,6 +227,9 @@ def run_scenario(
     - "optimized": prefixo estático travado no topo (10.000 tokens) + dinâmico no final (200)
     - "ttl_expired": tráfego esparso (intervalo > TTL de 5 min), perdendo o cache toda vez
     """
+    if requests <= 0:
+        raise ValueError(f"requests precisa ser um inteiro positivo (recebido: {requests})")
+
     cache_enabled = mode != "no_cache"
     engine = KVPrefixCacheEngine(pricing=pricing, cache_enabled=cache_enabled)
 
@@ -237,24 +257,16 @@ def run_scenario(
             # Erro clássico de 1 linha: timestamp dinâmico no Bloco 0!
             prefix = [f"2026-12-30T14:00:{i:04d}Z"] + static_prefix[1:]
             tokens = prefix + question
-            stats = engine.process_request(tokens, now_seconds=now, cacheable_prefix_len=10_000)
-
         elif mode == "bug_mcp_order":
             # 8 ferramentas MCP carregadas em paralelo em ordem não-determinística (8! = 40.320 ordens)
             shuffled = list(mcp_tools)
             rng.shuffle(shuffled)
             tool_header = json.dumps(shuffled).split()
-            prefix = tool_header + static_prefix[len(tool_header) :]
-            tokens = prefix + question
-            stats = engine.process_request(tokens, now_seconds=now, cacheable_prefix_len=10_000)
-
-        elif mode == "ttl_expired":
+            tokens = tool_header + static_prefix[len(tool_header) :] + question
+        else:  # "optimized", "no_cache" ou "ttl_expired"
             tokens = static_prefix + question
-            stats = engine.process_request(tokens, now_seconds=now, cacheable_prefix_len=10_000)
 
-        else:  # "optimized" ou "no_cache"
-            tokens = static_prefix + question
-            stats = engine.process_request(tokens, now_seconds=now, cacheable_prefix_len=10_000)
+        stats = engine.process_request(tokens, now_seconds=now, cacheable_prefix_len=10_000)
 
         total_in += len(tokens)
         total_read += stats.cache_read_tokens
@@ -289,6 +301,11 @@ def demonstrate_hash_avalanche() -> Tuple[List[str], List[str], List[str]]:
     )
 
 
+def _print_table(scenarios: Sequence[ScenarioSummary]) -> None:
+    for s in scenarios:
+        print(f"{s.label:<42} {s.hit_rate_pct:>6.1f}% {s.avg_ttft_ms:>9.0f} ms {f'${s.total_cost_usd:.2f}':>16}")
+
+
 def print_report() -> None:
     print("=" * 84)
     print("  SIMULADOR DE PROMPT CACHING & KV CACHE (100% OFFLINE — 1.000 REQUISIÇÕES)")
@@ -302,11 +319,13 @@ def print_report() -> None:
     print(f"    Bug na posição 0      : {h_top}  --> 0/4 blocos preservados (CACHE MISS total!)")
     print(f"    Dinâmico no último    : {h_end}  --> 3/4 blocos preservados (CACHE HIT!)")
 
+    header = f"{'Cenário':<42} {'Cache %':>7} {'TTFT est.*':>12} {'Custo 1k reqs':>16}"
+
     # 2) Cenário A — Claude Sonnet 4.6
     print(f"\n[2] Comparativo — {CLAUDE_SONNET_4_6.name}")
     print("    ($3,00/MTok base | $3,75/MTok escrita 5m | $0,30/MTok leitura -90%)")
     print("-" * 84)
-    print(f"{'Cenário':<42} {'Hit %':>7} {'TTFT médio':>12} {'Custo 1k reqs':>16}")
+    print(header)
     print("-" * 84)
 
     sonnet_scenarios = [
@@ -316,25 +335,35 @@ def print_report() -> None:
         run_scenario("4. Cache ON + TTL expirado (a cada 15m)", CLAUDE_SONNET_4_6, mode="ttl_expired", interval_seconds=900),
         run_scenario("5. OTIMIZADO (fixo no topo + dyn no fim)", CLAUDE_SONNET_4_6, mode="optimized"),
     ]
-    for s in sonnet_scenarios:
-        print(f"{s.label:<42} {s.hit_rate_pct:>6.1f}% {s.avg_ttft_ms:>9.0f} ms {f'${s.total_cost_usd:.2f}':>16}")
+    _print_table(sonnet_scenarios)
 
     ratio = sonnet_scenarios[0].total_cost_usd / sonnet_scenarios[-1].total_cost_usd
     print("-" * 84)
     print(f"    >> Diferença Bug linha 1 vs Otimizado: {ratio:.1f}x mais caro (${sonnet_scenarios[0].total_cost_usd:.2f} vs ${sonnet_scenarios[-1].total_cost_usd:.2f})")
 
-    # 3) Cenário B — GPT-5
-    print(f"\n[3] Comparativo — {GPT_5.name}")
-    print("    ($1,25/MTok base | $0,125/MTok cached input -90%)")
+    # 3) Cenário B — GPT-5 (histórico)
+    print(f"\n[3] Exemplo histórico — {GPT_5.name}, desligado em 11/12/2026")
+    print("    ($1,25/MTok base | $0,125/MTok cached -90% | blocos de 128, regra pré-GPT-5.6)")
+    print("-" * 84)
+    print(header)
     print("-" * 84)
     gpt_bug = run_scenario("1. BUG datetime.now() na linha 1", GPT_5, mode="bug_timestamp_top")
     gpt_opt = run_scenario("2. OTIMIZADO (fixo no topo + dyn no fim)", GPT_5, mode="optimized")
-    for s in (gpt_bug, gpt_opt):
-        print(f"{s.label:<42} {s.hit_rate_pct:>6.1f}% {s.avg_ttft_ms:>9.0f} ms {f'${s.total_cost_usd:.2f}':>16}")
+    _print_table((gpt_bug, gpt_opt))
     print("-" * 84)
-    print(f"    >> Economia no GPT-5: -{(1 - gpt_opt.total_cost_usd / gpt_bug.total_cost_usd) * 100:.1f}% (${gpt_bug.total_cost_usd:.2f} -> ${gpt_opt.total_cost_usd:.2f})")
-    print()
+    print(f"    >> Economia no GPT-5 (histórico): -{(1 - gpt_opt.total_cost_usd / gpt_bug.total_cost_usd) * 100:.1f}% (${gpt_bug.total_cost_usd:.2f} -> ${gpt_opt.total_cost_usd:.2f})")
+    print("    GPT-5.6+: escrita 1,25×, leitura -90% a -95% (não simulado aqui)")
+
+    print("\n* TTFT: estimativa ilustrativa do simulador, não é medição de API real.")
+    print("  Cache %: percentual dos tokens de entrada lidos do cache.")
+
+
+def main() -> None:
+    reconfigure = getattr(sys.stdout, "reconfigure", None)
+    if reconfigure:
+        reconfigure(errors="backslashreplace")
+    print_report()
 
 
 if __name__ == "__main__":
-    print_report()
+    main()
